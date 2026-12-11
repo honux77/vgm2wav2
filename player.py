@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -69,10 +70,9 @@ PLAYLIST_EXTS = {'.m3u'}
 SAMPLE_RATE  = 44100
 CHANNELS     = 2
 CHUNK_FRAMES = 4096         # was 2048 — larger block = fewer callbacks, less underrun risk
-VIS_BINS     = 60           # spectrum bars
 _QUEUE_MAX   = 80           # ~80 * 4096/44100 ≈ 7.4 s of buffer headroom
-
-VIS_CHARS = " ▁▂▃▄▅▆▇█"
+RING_FRAMES  = 16384        # recent output kept for the visualizer (~0.37 s)
+FFT_SIZE     = 4096
 
 # ── Metadata parsing ──────────────────────────────────────────────────────
 
@@ -217,11 +217,14 @@ class AudioEngine:
         self._paused = False
         self._elapsed = 0.0
         self._duration = 0.0
-        self.vis_data = np.zeros(VIS_BINS)
-        self._vis_lock = threading.Lock()
         self._on_finish: Optional[callable] = None
-        # Pre-computed Hanning window — avoids per-callback allocation
-        self._hanning = np.hanning(CHUNK_FRAMES)
+        # Ring buffer of recently output samples. The audio callback only
+        # copies into it; all analysis happens on the UI thread.
+        self._ring = np.zeros((RING_FRAMES, CHANNELS), dtype=np.float32)
+        self._ring_pos = 0          # total frames ever written
+        self._ring_time = 0.0       # monotonic time of the last write
+        self._ring_block = CHUNK_FRAMES
+        self._vis_lock = threading.Lock()
 
     def play(self, filepath: str, loops: int = 2, fade: float = 8.0,
              on_finish=None):
@@ -329,24 +332,21 @@ class AudioEngine:
         if not self._paused:
             self._elapsed += frames / SAMPLE_RATE
 
-        # Spectrum via FFT on left channel (pre-computed Hanning avoids alloc)
-        mono = outdata[:, 0].astype(np.float32) / 32768.0
-        if frames >= CHUNK_FRAMES:
-            windowed = mono[:CHUNK_FRAMES] * self._hanning
-            fft = np.abs(np.fft.rfft(windowed))
-            n = len(fft)
-            # Log-scale bin mapping (start at ~200 Hz to skip always-on sub-bass)
-            edges = np.logspace(np.log10(max(n * 200 / SAMPLE_RATE, 1)),
-                                np.log10(n), VIS_BINS + 1).astype(int)
-            edges = np.clip(edges, 1, n)
-            bins = np.array([fft[edges[i]:edges[i+1]].mean() if edges[i] < edges[i+1]
-                             else fft[edges[i]]
-                             for i in range(VIS_BINS)])
-            peak = bins.max()
-            bins = np.clip(bins / (peak + 1e-9), 0.0, 1.0) if peak > 1e-9 else bins
-            bins = np.power(bins, 1.5)  # power curve: quiet bins fall toward zero
-            with self._vis_lock:
-                self.vis_data = bins
+        if not self._paused:
+            self._ring_write(outdata)
+
+    def _ring_write(self, block: np.ndarray):
+        n = min(len(block), RING_FRAMES)
+        data = block[-n:].astype(np.float32) * (1.0 / 32768.0)
+        with self._vis_lock:
+            start = self._ring_pos % RING_FRAMES
+            first = min(n, RING_FRAMES - start)
+            self._ring[start:start + first] = data[:first]
+            if first < n:
+                self._ring[:n - first] = data[first:]
+            self._ring_pos += n
+            self._ring_time = time.monotonic()
+            self._ring_block = n
 
     def pause(self):
         if self._proc and not self._paused:
@@ -387,7 +387,7 @@ class AudioEngine:
                 break
         self._leftover = np.zeros(0, dtype=np.int16)
         with self._vis_lock:
-            self.vis_data = np.zeros(VIS_BINS)
+            self._ring[:] = 0.0
         self._elapsed = 0.0
 
     @property
@@ -406,9 +406,20 @@ class AudioEngine:
     def is_paused(self) -> bool:
         return self._paused
 
-    def get_vis(self) -> np.ndarray:
+    def get_window(self, n: int) -> np.ndarray:
+        """Return the last ``n`` frames (n, CHANNELS) near what is audible now.
+
+        A callback block starts sounding roughly when the next callback fires,
+        so the play head is estimated by interpolating inside the newest block.
+        This lets the UI animate at a higher rate than the callback rate.
+        """
+        n = min(n, RING_FRAMES - CHUNK_FRAMES)
         with self._vis_lock:
-            return self.vis_data.copy()
+            since = time.monotonic() - self._ring_time
+            ahead = int(min(max(since, 0.0) * SAMPLE_RATE, self._ring_block))
+            end = self._ring_pos - self._ring_block + ahead
+            idx = (np.arange(end - n, end) % RING_FRAMES)
+            return self._ring[idx]
 
 
 # ── Textual widgets ───────────────────────────────────────────────────────
@@ -438,60 +449,279 @@ class MetadataPanel(Static):
         self.update("\n".join(parts))
 
 
-_BLOCK = " ▁▂▃▄▅▆▇█"
-_BAR_ROWS = 4  # number of spectrum rows
+# ── Visualizer ────────────────────────────────────────────────────────────
 
-class SpectrumPanel(Static):
+def _gradient(stops: list, n: int) -> list[str]:
+    """n hex colors interpolated across [(pos 0..1, (r, g, b)), ...]."""
+    pos = np.array([p for p, _ in stops], dtype=float)
+    rgb = np.array([c for _, c in stops], dtype=float)
+    out = []
+    for x in np.linspace(0.0, 1.0, n):
+        r, g, b = (int(np.interp(x, pos, rgb[:, k])) for k in range(3))
+        out.append(f"#{r:02x}{g:02x}{b:02x}")
+    return out
+
+
+_BLOCK      = " ▁▂▃▄▅▆▇█"
+_BAR_GRAD   = _gradient([(0.0, (0, 190, 255)), (0.45, (70, 255, 140)),
+                         (0.75, (255, 215, 0)), (1.0, (255, 50, 80))], 64)
+_HEAT       = _gradient([(0.0, (6, 6, 18)), (0.22, (40, 12, 110)),
+                         (0.48, (170, 25, 125)), (0.74, (255, 115, 25)),
+                         (1.0, (255, 250, 190))], 48)
+_SCOPE_GRAD = _gradient([(0.0, (90, 255, 230)), (0.5, (90, 160, 255)),
+                         (1.0, (220, 90, 255))], 32)
+_PEAK_STYLE = "bold #f0f0ff"
+# Braille dot bits for a 4 (rows) x 2 (cols) cell
+_BRAILLE_W = np.array([[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]])
+
+VIS_MODES = [("spectrum", "Spectrum"), ("scope", "Oscilloscope"),
+             ("spectrogram", "Spectrogram")]
+
+
+class _Analyzer:
+    """Log-frequency band analyzer with a fixed dB range."""
+    F_LO, F_HI = 40.0, 16000.0
+    TILT_DB_PER_OCT = 1.5    # lift highs so harmonics are visible next to bass
+
+    def __init__(self):
+        self._win = np.hanning(FFT_SIZE).astype(np.float32)
+        self._norm = 2.0 / self._win.sum()            # full-scale sine → 1.0
+        self._freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
+        self._bands: dict[int, tuple] = {}
+
+    def _layout(self, n: int):
+        if n not in self._bands:
+            df = SAMPLE_RATE / FFT_SIZE
+            edges = np.geomspace(self.F_LO, self.F_HI, n + 1)
+            lo = np.ceil(edges[:-1] / df).astype(int)
+            hi = np.ceil(edges[1:] / df).astype(int)
+            centers = np.sqrt(edges[:-1] * edges[1:])
+            tilt = self.TILT_DB_PER_OCT * np.log2(centers / 1000.0)
+            self._bands[n] = (lo, hi, hi > lo, centers, tilt)
+        return self._bands[n]
+
+    def bands_db(self, mono: np.ndarray, n: int) -> np.ndarray:
+        mag = np.abs(np.fft.rfft(mono[-FFT_SIZE:] * self._win)) * self._norm
+        lo, hi, wide, centers, tilt = self._layout(n)
+        # Wide bands take the max bin; bands narrower than one bin interpolate
+        peak = np.maximum.reduceat(mag[:hi[-1]], lo)
+        interp = np.interp(centers, self._freqs, mag)
+        vals = np.where(wide, peak, interp)
+        return 20.0 * np.log10(vals + 1e-9) + tilt
+
+
+class VisualizerPanel(Static):
+    """Spectrum bars / braille oscilloscope / spectrogram waterfall."""
     DEFAULT_CSS = """
-    SpectrumPanel {
-        height: 8;
+    VisualizerPanel {
+        height: 12;
         border: solid $accent;
+        border-title-color: $text-accent;
         padding: 0 1;
     }
     """
 
-    def render_spectrum(self, vis: np.ndarray, elapsed: float,
-                        duration: float, paused: bool):
-        n = len(vis)
-        total_levels = _BAR_ROWS * 8   # each row = 8 sub-levels
+    SPEC_DB = (-58.0, -24.0)      # dB range mapped to the bar height
+    HEAT_DB = (-64.0, -26.0)      # dB range mapped to the heat colormap
+    FALL_PER_SEC = 1.6            # bar fall speed (full height / s)
+    PEAK_HOLD = 0.45              # seconds peak caps stay before falling
+    PEAK_FALL_PER_SEC = 0.55
+    SCOPE_SPAN = 1024             # samples shown across the scope
 
-        # Build rows bottom-to-top, then reverse for display top-to-bottom
-        rows = []
-        colors = ["bright_green", "green", "yellow", "red"]
-        for row_idx in range(_BAR_ROWS):          # 0 = bottom
-            row_str = ""
-            for v in vis:
-                level = v * total_levels           # 0..total_levels float
-                sub = level - row_idx * 8          # portion in this row
-                sub = max(0.0, min(8.0, sub))
-                row_str += _BLOCK[int(sub)]
-            rows.append((row_str, colors[row_idx]))
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mode = 0
+        self._an = _Analyzer()
+        self._last_t = time.monotonic()
+        self._levels = np.zeros(0)
+        self._peaks = np.zeros(0)
+        self._hold = np.zeros(0)
+        self._gain = 1.0
+        self._heat = np.zeros((0, 0))
+        self._frame: Optional[RichText] = None
+        self._update_title()
 
-        rows.reverse()  # top row first
+    def cycle_mode(self):
+        self.mode = (self.mode + 1) % len(VIS_MODES)
+        self._update_title()
 
-        status = "⏸ " if paused else "▶ "
-        e_min, e_sec = int(elapsed // 60), int(elapsed % 60)
-        e_str = f"{e_min}:{e_sec:02d}"
+    def _update_title(self):
+        self.border_title = f"{VIS_MODES[self.mode][1]}"
+        self.border_subtitle = "v: 모드 전환"
 
-        # Indent spectrum bars to align with the progress bar's bar portion
-        indent = " " * (len(status) + len(e_str) + 1)
+    # ── frame ────────────────────────────────────────────────────────────
 
-        if duration > 0:
-            d_min, d_sec = int(duration // 60), int(duration % 60)
-            d_str = f"{d_min}:{d_sec:02d}"
-            pct = min(elapsed / duration, 1.0)
-            bar_w = n - len(e_str) - len(d_str) - len(status) - 3
-            if bar_w > 0:
-                filled = int(pct * bar_w)
-                bar = "█" * filled + "░" * (bar_w - filled)
-                prog = f"{status}[cyan]{e_str}[/cyan] {bar} [cyan]{d_str}[/cyan]"
+    def render_frame(self, engine: "AudioEngine"):
+        now = time.monotonic()
+        dt = min(now - self._last_t, 0.2)
+        self._last_t = now
+
+        w = self.content_size.width
+        rows = self.content_size.height - 1           # last line = progress
+        if w < 8 or rows < 2:
+            return
+
+        # Freeze the picture while paused instead of decaying it
+        if not engine.is_paused or self._frame is None:
+            stereo = engine.get_window(FFT_SIZE)
+            mono = stereo.mean(axis=1)
+            kind = VIS_MODES[self.mode][0]
+            if kind == "spectrum":
+                self._frame = self._spectrum(mono, w, rows, dt)
+            elif kind == "scope":
+                self._frame = self._scope(mono, w, rows)
             else:
-                prog = f"{status}[cyan]{e_str}[/cyan] / [cyan]{d_str}[/cyan]"
-        else:
-            prog = f"{status}[cyan]{e_str}[/cyan]"
+                self._frame = self._spectrogram(mono, w, rows)
 
-        lines = "\n".join(f"{indent}[{c}]{r}[/{c}]" for r, c in rows) + "\n\n" + prog
-        self.update(lines)
+        out = self._frame.copy()
+        out.append("\n")
+        out.append_text(self._progress(engine, w))
+        self.update(out)
+
+    # ── spectrum bars ────────────────────────────────────────────────────
+
+    def _spectrum(self, mono, w, rows, dt) -> RichText:
+        nb = (w + 1) // 2                             # 1-cell bar + 1-cell gap
+        if len(self._levels) != nb:
+            self._levels = np.zeros(nb)
+            self._peaks = np.zeros(nb)
+            self._hold = np.zeros(nb)
+
+        lo, hi = self.SPEC_DB
+        target = np.clip((self._an.bands_db(mono, nb) - lo) / (hi - lo), 0, 1)
+
+        # Fast attack, constant-speed fall
+        lv = self._levels
+        rising = target > lv
+        lv[rising] += (target[rising] - lv[rising]) * 0.7
+        lv[~rising] = np.maximum(target[~rising], lv[~rising] - self.FALL_PER_SEC * dt)
+
+        # Peak caps: hold, then fall
+        pk, hold = self._peaks, self._hold
+        bump = lv >= pk
+        pk[bump] = lv[bump]
+        hold[bump] = self.PEAK_HOLD
+        hold[~bump] -= dt
+        falling = ~bump & (hold <= 0)
+        pk[falling] = np.maximum(lv[falling], pk[falling] - self.PEAK_FALL_PER_SEC * dt)
+
+        margin = (w - (nb * 2 - 1)) // 2
+        sub = lv * rows * 8
+        peak_row = np.minimum((pk * rows).astype(int), rows - 1)
+        lines = []
+        for r in range(rows - 1, -1, -1):             # top → bottom
+            cell = np.clip(sub - r * 8, 0, 8).astype(int)
+            chars = [" "] * margin
+            caps = []
+            for i, c in enumerate(cell):
+                if c == 0 and peak_row[i] == r and pk[i] > 0.03:
+                    caps.append(margin + i * 2)
+                    chars.append("▔")
+                else:
+                    chars.append(_BLOCK[c])
+                chars.append(" ")
+            color = _BAR_GRAD[int(r / max(rows - 1, 1) * (len(_BAR_GRAD) - 1))]
+            line = RichText("".join(chars[:w]), style=color)
+            for x in caps:
+                line.stylize(_PEAK_STYLE, x, x + 1)
+            lines.append(line)
+        return RichText("\n").join(lines)
+
+    # ── braille oscilloscope ─────────────────────────────────────────────
+
+    def _scope(self, mono, w, rows) -> RichText:
+        xs, ys = w * 2, rows * 4
+        span = self.SCOPE_SPAN
+        mono = mono - mono.mean()                     # chips often carry DC offset
+        n = len(mono)
+
+        # Rising zero-crossing trigger for a stable waveform
+        start = n - span - 1
+        lo_s = max(1, n - span * 2)
+        seg = mono[lo_s:start + 1]
+        cross = np.nonzero((seg[:-1] < 0) & (seg[1:] >= 0))[0]
+        if len(cross):
+            start = lo_s + cross[-1] + 1
+        win = mono[start:start + span + 1]
+
+        # Smoothed auto-gain: drop instantly, rise slowly
+        target = min(0.9 / max(np.abs(win).max(), 0.02), 8.0)
+        self._gain = target if target < self._gain else self._gain + (target - self._gain) * 0.05
+
+        edges = np.linspace(0, span, xs + 1).astype(int)
+        mn = np.minimum.reduceat(win[:span], edges[:-1])
+        mx = np.maximum.reduceat(win[:span], edges[:-1])
+        nxt = win[edges[1:]]                           # connect to next column
+        mn, mx = np.minimum(mn, nxt), np.maximum(mx, nxt)
+
+        def to_y(v):
+            return np.clip(((1.0 - v * self._gain) * 0.5 * (ys - 1)).round(), 0, ys - 1)
+
+        top, bot = to_y(mx), to_y(mn)
+        yy = np.arange(ys)[:, None]
+        grid = (yy >= top[None, :]) & (yy <= bot[None, :])
+        codes = (grid.reshape(rows, 4, w, 2) * _BRAILLE_W[None, :, None, :]).sum(axis=(1, 3))
+
+        lines = []
+        for r in range(rows):
+            text = "".join(chr(0x2800 + c) if c else " " for c in codes[r])
+            dist = abs(r - (rows - 1) / 2) / max((rows - 1) / 2, 1)
+            lines.append(RichText(text, style=_SCOPE_GRAD[int(dist * (len(_SCOPE_GRAD) - 1))]))
+        return RichText("\n").join(lines)
+
+    # ── spectrogram waterfall ────────────────────────────────────────────
+
+    def _spectrogram(self, mono, w, rows) -> RichText:
+        px = rows * 2                                  # ▀ = 2 pixels per cell
+        if self._heat.shape != (px, w):
+            self._heat = np.zeros((px, w))
+        lo, hi = self.HEAT_DB
+        col = np.clip((self._an.bands_db(mono, px) - lo) / (hi - lo), 0, 1)
+        self._heat = np.roll(self._heat, -1, axis=1)
+        self._heat[:, -1] = col ** 1.3
+
+        q = (self._heat * (len(_HEAT) - 1)).astype(int)
+        lines = []
+        for r in range(rows):
+            upper, lower = q[px - 1 - 2 * r], q[px - 2 - 2 * r]
+            line = RichText("▀" * w)
+            x = 0
+            while x < w:                               # merge equal-color runs
+                u, d = upper[x], lower[x]
+                e = x + 1
+                while e < w and upper[e] == u and lower[e] == d:
+                    e += 1
+                line.stylize(f"{_HEAT[u]} on {_HEAT[d]}", x, e)
+                x = e
+            lines.append(line)
+        return RichText("\n").join(lines)
+
+    # ── progress line ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _progress(engine: "AudioEngine", w: int) -> RichText:
+        elapsed, duration = engine.elapsed, engine.duration
+        status = "⏸ " if engine.is_paused else "▶ "
+        e_str = f"{int(elapsed // 60)}:{int(elapsed % 60):02d}"
+        out = RichText(status, style="bold")
+        out.append(e_str, style="cyan")
+        if duration <= 0:
+            return out
+        d_str = f"{int(duration // 60)}:{int(duration % 60):02d}"
+        bar_w = w - len(status) - len(e_str) - len(d_str) - 2
+        if bar_w > 0:
+            filled = int(min(elapsed / duration, 1.0) * bar_w)
+            out.append(" ")
+            for i in range(filled):
+                out.append("━", style=_BAR_GRAD[int(i / max(bar_w - 1, 1) * 40)])
+            if filled < bar_w:
+                out.append("╸" if filled else "─", style="#ffffff" if filled else "grey35")
+                out.append("─" * (bar_w - filled - 1), style="grey35")
+            out.append(" ")
+        else:
+            out.append(" / ")
+        out.append(d_str, style="cyan")
+        return out
 
 
 # ── File browser ──────────────────────────────────────────────────────────
@@ -711,6 +941,7 @@ HELP_TEXT = """\
   [yellow]G[/yellow]          경로 직접 입력으로 이동
 
 [bold]기타[/bold]
+  [yellow]V[/yellow]          시각화 모드 전환
   [yellow]L / F[/yellow]      재생목록 ↔ 파일 탐색기 토글
   [yellow]S[/yellow]          재생목록을 M3U 파일로 저장
   [yellow]H[/yellow]          이 도움말 표시 / 닫기
@@ -774,6 +1005,7 @@ class PlayerApp(App):
         Binding("a",         "add_selected",   "선택추가"),
         Binding("c",         "convert_selected", "변환"),
         Binding("delete",    "delete_track",   "삭제"),
+        Binding("v",         "cycle_vis",      "시각화"),
         Binding("h",         "help",           "Help"),
         Binding("q",         "quit",           "Quit"),
     ]
@@ -793,7 +1025,7 @@ class PlayerApp(App):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield MetadataPanel(id="meta")
-        yield SpectrumPanel(id="spectrum")
+        yield VisualizerPanel(id="spectrum")
         with TabbedContent(id="tabs"):
             with TabPane("재생목록", id="tab-playlist"):
                 yield ListView(
@@ -811,7 +1043,7 @@ class PlayerApp(App):
         yield Footer()
 
     def on_mount(self):
-        self.set_interval(1 / 20, self._tick)
+        self.set_interval(1 / 30, self._tick)
         if self.playlist:
             self._play_current()
         else:
@@ -820,10 +1052,7 @@ class PlayerApp(App):
     # ── UI update loop ────────────────────────────────────────────────────
 
     def _tick(self):
-        vis = self.engine.get_vis()
-        sp = self.query_one("#spectrum", SpectrumPanel)
-        sp.render_spectrum(vis, self.engine.elapsed, self.engine.duration,
-                           self.engine.is_paused)
+        self.query_one("#spectrum", VisualizerPanel).render_frame(self.engine)
 
     # ── Playback ──────────────────────────────────────────────────────────
 
@@ -848,6 +1077,9 @@ class PlayerApp(App):
         )
 
     # ── Actions ───────────────────────────────────────────────────────────
+
+    def action_cycle_vis(self):
+        self.query_one("#spectrum", VisualizerPanel).cycle_mode()
 
     def action_help(self):
         self.push_screen(HelpScreen())
