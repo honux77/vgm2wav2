@@ -306,6 +306,14 @@ class AudioEngine:
             self._on_finish()
 
     def _audio_cb(self, outdata, frames, time_info, status):
+        # While paused, emit silence and leave the queue untouched. Pausing only
+        # the producer is not enough: fast decoders (ffmpeg for mp3 etc.) fill
+        # the whole queue ahead of time, so playback would continue for
+        # several seconds from the buffered chunks.
+        if self._paused:
+            outdata.fill(0)
+            return
+
         need = frames * CHANNELS
 
         # Fill from leftover + queue chunks.
@@ -329,11 +337,8 @@ class AudioEngine:
             outdata[:] = flat.reshape(frames, CHANNELS)
             self._leftover = np.zeros(0, dtype=np.int16)
 
-        if not self._paused:
-            self._elapsed += frames / SAMPLE_RATE
-
-        if not self._paused:
-            self._ring_write(outdata)
+        self._elapsed += frames / SAMPLE_RATE
+        self._ring_write(outdata)
 
     def _ring_write(self, block: np.ndarray):
         n = min(len(block), RING_FRAMES)

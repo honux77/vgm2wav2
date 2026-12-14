@@ -33,6 +33,18 @@ VGM/S98/DRO/GYM/NSF/SPC 등 게임 음악 파일을 WAV/MP3/AAC 등으로 변환
 | FLAC | `flac` | ffmpeg |
 | 기타 | ffmpeg 지원 포맷 이름 | ffmpeg |
 
+## 빠른 시작 (macOS / Linux)
+
+```bash
+./build.sh            # vgm2wav2 빌드 + .venv 생성/의존성 설치
+./run.sh bgm.vgm      # TUI 플레이어 실행 (인수 없으면 파일 탐색기)
+```
+
+- `./build.sh --clean` — `build/`를 지우고 새로 빌드
+- `./build.sh --dist` — PyInstaller로 `dist/vgm-player/` 단독 실행 패키지 생성
+- `run.sh`는 빌드 결과물이나 `.venv`가 없으면 `build.sh`를 먼저 실행합니다.
+- 심볼릭 링크로 걸어도 동작합니다: `ln -s "$PWD/run.sh" ~/.local/bin/vgmplay`
+
 ## 빌드
 
 ### 의존성
