@@ -43,6 +43,7 @@ namespace fs = std::filesystem;
 #define BUFFER_LEN 2048
 
 static double        fade_len      = 8.0;
+static double        start_sec     = 0.0;    // --start: skip this many seconds
 static unsigned int  sample_rate   = 44100;
 static unsigned int  bit_depth     = 16;
 static unsigned int  loops         = 2;
@@ -400,6 +401,13 @@ static int render_to_file(DATA_LOADER *loader, const char *in_name, const char *
         fprintf(stderr, "%s -> %s  [%.1fs]\n",
             in_name, out_path, plrEngine->Sample2Second(totalFrames));
 
+    if(start_sec > 0.0) {
+        unsigned int skip = (unsigned int)(start_sec * sample_rate);
+        if(skip > totalFrames) skip = totalFrames;
+        player.Seek(PLAYPOS_SAMPLE, skip);
+        totalFrames -= skip;
+    }
+
     if(!is_piped_output())
         write_wav_header(f, totalFrames, bit_depth);
 
@@ -466,6 +474,13 @@ static int render_gme_track(Music_Emu *emu, int track_idx,
     }
 
     unsigned int total_frames = (unsigned int)((long long)total_ms * sample_rate / 1000);
+    if(start_sec > 0.0) {
+        long start_ms = (long)(start_sec * 1000);
+        if(start_ms > total_ms) start_ms = total_ms;
+        gme_seek(emu, (int)start_ms);
+        unsigned int skip = (unsigned int)((long long)start_ms * sample_rate / 1000);
+        total_frames = skip < total_frames ? total_frames - skip : 0;
+    }
 
     FILE *f = open_output_s16le(out_path);
     if(!f) {
@@ -689,6 +704,7 @@ int main(int argc, const char *argv[]) {
         else if(str_istarts(arg, "--samplerate")) { val = next_val(); if(val) sample_rate = scan_uint(val); }
         else if(str_istarts(arg, "--bps"))   { val = next_val(); if(val) bit_depth    = scan_uint(val); }
         else if(str_istarts(arg, "--fade"))  { val = next_val(); if(val) fade_len     = strtod(val, NULL); }
+        else if(str_istarts(arg, "--start")) { val = next_val(); if(val) start_sec    = strtod(val, NULL); }
         else if(str_istarts(arg, "--format")) { val = next_val(); if(val) output_format = val; }
         else if(str_istarts(arg, "--engine")) {
             val = next_val();
@@ -733,6 +749,7 @@ int main(int argc, const char *argv[]) {
             "  --bps n         16/24/32 (default: 16; ignored for GME engine)\n"
             "  --fade x        fade-out seconds (default: 8.0)\n"
             "  --loops n       loop count (default: 2)\n"
+            "  --start x       start playback/rendering at x seconds (default: 0)\n"
             "  --skip          skip if output file already exists (default: overwrite)\n"
             "  --dryrun        print what would be done without converting\n",
             self);

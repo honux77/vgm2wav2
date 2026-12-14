@@ -12,6 +12,7 @@ import ctypes
 import gzip
 import os
 import queue as _queue
+import random
 import re
 import signal
 import struct
@@ -47,11 +48,13 @@ def _resume_process(pid: int):
 
 import numpy as np
 import sounddevice as sd
+from rich.cells import cell_len
 from rich.text import Text as RichText
 from textual.app import App, ComposeResult
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.containers import Horizontal, Vertical
 from textual.widgets import (
     Checkbox, DirectoryTree, Footer, Header, Input, Label, ListItem, ListView,
@@ -218,6 +221,14 @@ class AudioEngine:
         self._elapsed = 0.0
         self._duration = 0.0
         self._on_finish: Optional[callable] = None
+        # Set by the reader at decoder EOF; the audio callback then sets
+        # _drained once every queued sample has been handed to the device.
+        self._eof = False
+        self._drained = threading.Event()
+        self._gen = 0               # bumped per play() so stale readers bail out
+        self._file: Optional[str] = None
+        self._loops = 2
+        self._fade = 8.0
         # Ring buffer of recently output samples. The audio callback only
         # copies into it; all analysis happens on the UI thread.
         self._ring = np.zeros((RING_FRAMES, CHANNELS), dtype=np.float32)
@@ -227,11 +238,15 @@ class AudioEngine:
         self._vis_lock = threading.Lock()
 
     def play(self, filepath: str, loops: int = 2, fade: float = 8.0,
-             on_finish=None):
+             on_finish=None, start: float = 0.0):
         self.stop()
+        self._file, self._loops, self._fade = filepath, loops, fade
+        self._gen += 1
+        self._eof = False
+        self._drained.clear()
         self._running = True
         self._paused = False
-        self._elapsed = 0.0
+        self._elapsed = start
         self._duration = 0.0
         self._on_finish = on_finish
         self._leftover = np.zeros(0, dtype=np.int16)
@@ -244,12 +259,18 @@ class AudioEngine:
 
         ext = Path(filepath).suffix.lower()
         if ext in STD_AUDIO_EXTS:
-            cmd = ['ffmpeg', '-hide_banner', '-i', filepath,
-                   '-f', 's16le', '-ac', '2', '-ar', str(SAMPLE_RATE), '-']
+            cmd = ['ffmpeg', '-hide_banner']
+            if start > 0:
+                cmd += ['-ss', f"{start:.3f}"]   # input seek: fast
+            cmd += ['-i', filepath,
+                    '-f', 's16le', '-ac', '2', '-ar', str(SAMPLE_RATE), '-']
         else:
             cmd = [self._bin, "--stdout", "--bps", "16",
-                   f"--loops={loops}", f"--fade={fade}", filepath]
-        self._proc = subprocess.Popen(
+                   f"--loops={loops}", f"--fade={fade}"]
+            if start > 0:
+                cmd.append(f"--start={start:.3f}")
+            cmd.append(filepath)
+        self._proc = proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -259,8 +280,9 @@ class AudioEngine:
         # Parse duration from stderr:
         #   vgm2wav2 → "filename  [12.3s]"
         #   ffmpeg   → "  Duration: 00:03:45.23, ..."
+        # Both report the full length even when started at an offset.
         def _stderr_reader():
-            for raw in self._proc.stderr:
+            for raw in proc.stderr:
                 line = raw.decode("utf-8", errors="replace")
                 m = re.search(r'\[(\d+\.?\d*)s\]', line)
                 if m:
@@ -271,7 +293,7 @@ class AudioEngine:
                     h, mn, sc = int(m.group(1)), int(m.group(2)), float(m.group(3))
                     self._duration = h * 3600 + mn * 60 + sc
                     break
-            self._proc.stderr.read()  # drain rest
+            proc.stderr.read()  # drain rest
 
         threading.Thread(target=_stderr_reader, daemon=True).start()
 
@@ -283,24 +305,38 @@ class AudioEngine:
             callback=self._audio_cb,
         )
         self._stream.start()
-        threading.Thread(target=self._reader, daemon=True).start()
+        threading.Thread(target=self._reader,
+                         args=(self._gen, self._proc), daemon=True).start()
 
-    def _reader(self):
+    def _reader(self, gen: int, proc: subprocess.Popen):
+        live = lambda: self._running and self._gen == gen
         chunk_bytes = CHUNK_FRAMES * CHANNELS * 2
-        while self._running:
-            data = self._proc.stdout.read(chunk_bytes)
+        while live():
+            data = proc.stdout.read(chunk_bytes)
             if not data:
                 break
             # .copy() so the bytes object can be freed and we own the buffer
             samples = np.frombuffer(data, dtype=np.int16).copy()
             # queue.put blocks when full, giving natural backpressure
             # without any numpy allocation under a lock
-            while self._running:
+            while live():
                 try:
                     self._chunk_q.put(samples, timeout=0.05)
                     break
                 except _queue.Full:
                     continue
+        if not live():
+            return  # stopped or replaced by another track
+        # Decoder is done, but up to _QUEUE_MAX chunks (~7 s) may still be
+        # waiting to be played. Finish only after the callback drains them.
+        self._eof = True
+        while live() and not self._drained.wait(0.05):
+            pass
+        if not live():
+            return
+        time.sleep(CHUNK_FRAMES / SAMPLE_RATE)  # let the last block sound
+        if not live():
+            return
         self._running = False
         if self._on_finish:
             self._on_finish()
@@ -337,6 +373,9 @@ class AudioEngine:
             outdata[:] = flat.reshape(frames, CHANNELS)
             self._leftover = np.zeros(0, dtype=np.int16)
 
+        if self._eof and not len(self._leftover) and self._chunk_q.empty():
+            self._drained.set()
+
         self._elapsed += frames / SAMPLE_RATE
         self._ring_write(outdata)
 
@@ -362,6 +401,24 @@ class AudioEngine:
         if self._proc and self._paused:
             self._paused = False
             _resume_process(self._proc.pid)
+
+    def seek(self, pos: float):
+        """Restart the current track at ``pos`` seconds, keeping pause state."""
+        if not self._proc or not self._file:
+            return
+        duration = self._duration
+        if duration > 0:
+            pos = min(pos, max(duration - 1.0, 0.0))
+        pos = max(pos, 0.0)
+        was_paused, on_finish = self._paused, self._on_finish
+        self.play(self._file, self._loops, self._fade, on_finish, start=pos)
+        if not self._duration:
+            self._duration = duration
+        if was_paused:
+            self.pause()
+
+    def seek_relative(self, delta: float):
+        self.seek(self._elapsed + delta)
 
     def toggle_pause(self):
         if self._paused:
@@ -517,6 +574,12 @@ class _Analyzer:
 
 class VisualizerPanel(Static):
     """Spectrum bars / braille oscilloscope / spectrogram waterfall."""
+
+    class SeekRequested(Message):
+        """The progress bar was clicked at ``fraction`` (0..1) of the track."""
+        def __init__(self, fraction: float) -> None:
+            self.fraction = fraction
+            super().__init__()
     DEFAULT_CSS = """
     VisualizerPanel {
         height: 12;
@@ -544,6 +607,7 @@ class VisualizerPanel(Static):
         self._gain = 1.0
         self._heat = np.zeros((0, 0))
         self._frame: Optional[RichText] = None
+        self._bar: Optional[tuple[int, int]] = None   # (start x, width) in content
         self._update_title()
 
     def cycle_mode(self):
@@ -580,8 +644,20 @@ class VisualizerPanel(Static):
 
         out = self._frame.copy()
         out.append("\n")
-        out.append_text(self._progress(engine, w))
+        line, self._bar = self._progress(engine, w)
+        out.append_text(line)
         self.update(out)
+
+    def on_click(self, event) -> None:
+        off = event.get_content_offset(self)
+        if off is None or self._bar is None:
+            return
+        if off.y != self.content_size.height - 1:      # progress line only
+            return
+        x0, bar_w = self._bar
+        if x0 - 1 <= off.x <= x0 + bar_w:              # allow the edge cells
+            frac = min(max((off.x - x0) / max(bar_w - 1, 1), 0.0), 1.0)
+            self.post_message(self.SeekRequested(frac))
 
     # ── spectrum bars ────────────────────────────────────────────────────
 
@@ -704,17 +780,21 @@ class VisualizerPanel(Static):
     # ── progress line ────────────────────────────────────────────────────
 
     @staticmethod
-    def _progress(engine: "AudioEngine", w: int) -> RichText:
+    def _progress(engine: "AudioEngine", w: int):
+        """Return the progress line and the bar's (start x, width), if drawn."""
         elapsed, duration = engine.elapsed, engine.duration
         status = "⏸ " if engine.is_paused else "▶ "
         e_str = f"{int(elapsed // 60)}:{int(elapsed % 60):02d}"
         out = RichText(status, style="bold")
         out.append(e_str, style="cyan")
         if duration <= 0:
-            return out
+            return out, None
         d_str = f"{int(duration // 60)}:{int(duration % 60):02d}"
-        bar_w = w - len(status) - len(e_str) - len(d_str) - 2
+        head = cell_len(status) + len(e_str) + 1
+        bar_w = w - head - len(d_str) - 1
+        bar = None
         if bar_w > 0:
+            bar = (head, bar_w)
             filled = int(min(elapsed / duration, 1.0) * bar_w)
             out.append(" ")
             for i in range(filled):
@@ -726,7 +806,7 @@ class VisualizerPanel(Static):
         else:
             out.append(" / ")
         out.append(d_str, style="cyan")
-        return out
+        return out, bar
 
 
 # ── File browser ──────────────────────────────────────────────────────────
@@ -931,6 +1011,11 @@ HELP_TEXT = """\
   [yellow]Space[/yellow]      재생 / 일시정지  (탐색기에서는 파일 선택/해제)
   [yellow]N[/yellow]          다음 곡
   [yellow]P[/yellow]          이전 곡 (3초 이내: 현재 곡 처음부터)
+  [yellow]R[/yellow]          반복 모드 전환 (끄기 → 전체 → 한 곡)
+  [yellow]Z[/yellow]          셔플 켜기 / 끄기
+  [yellow]← / →[/yellow]      5초 뒤로 / 앞으로
+  [yellow][ / ][/yellow]      30초 뒤로 / 앞으로
+  [yellow]마우스 클릭[/yellow] 진행 막대 클릭 지점으로 이동
 
 [bold]재생목록[/bold]
   [yellow]↑ / ↓[/yellow]     재생목록 이동
@@ -1003,6 +1088,14 @@ class PlayerApp(App):
         Binding("space",     "toggle_pause",   "Play/Pause"),
         Binding("n",         "next_track",     "Next"),
         Binding("p",         "prev_track",     "Prev"),
+        Binding("r",         "cycle_repeat",   "반복"),
+        Binding("z",         "toggle_shuffle", "셔플"),
+        # priority: the tab bar would otherwise eat ←/→ when it has focus.
+        # check_action() lets the keys through to inputs and dialogs.
+        Binding("left",      "seek(-5)",       "-5초", show=False, priority=True),
+        Binding("right",     "seek(5)",        "+5초", show=False, priority=True),
+        Binding("left_square_bracket",  "seek(-30)", "-30초", show=False),
+        Binding("right_square_bracket", "seek(30)",  "+30초", show=False),
         Binding("l",         "toggle_tab",     "목록/탐색기"),
         Binding("f",         "toggle_tab",     "목록/탐색기", show=False),
         Binding("g",         "goto_dir",       "경로이동"),
@@ -1024,6 +1117,12 @@ class PlayerApp(App):
         self.fade     = fade
         self.current  = 0
         self.engine   = AudioEngine(binary)
+        self.repeat   = "off"           # "off" | "all" | "one"
+        self.shuffle  = False
+        # Shuffle state: indices already played in this round, and the
+        # order we moved through them so "previous" can walk back.
+        self._played: set[int] = set()
+        self._history: list[int] = []
 
     # ── Layout ────────────────────────────────────────────────────────────
 
@@ -1049,6 +1148,7 @@ class PlayerApp(App):
 
     def on_mount(self):
         self.set_interval(1 / 30, self._tick)
+        self._update_mode_label()
         if self.playlist:
             self._play_current()
         else:
@@ -1057,7 +1157,12 @@ class PlayerApp(App):
     # ── UI update loop ────────────────────────────────────────────────────
 
     def _tick(self):
-        self.query_one("#spectrum", VisualizerPanel).render_frame(self.engine)
+        # The timer can fire once more while the app is tearing down.
+        try:
+            vis = self.query_one("#spectrum", VisualizerPanel)
+        except NoMatches:
+            return
+        vis.render_frame(self.engine)
 
     # ── Playback ──────────────────────────────────────────────────────────
 
@@ -1078,8 +1183,65 @@ class PlayerApp(App):
             fp,
             loops=self.loops,
             fade=self.fade,
-            on_finish=lambda: self.call_from_thread(self.action_next_track),
+            on_finish=lambda: self.call_from_thread(self._on_track_finished),
         )
+
+    def _on_track_finished(self):
+        if self.repeat == "one":
+            self._play_current()
+        else:
+            self.action_next_track()
+
+    # ── Repeat / shuffle ──────────────────────────────────────────────────
+
+    _REPEAT_LABELS = {"off": "반복 끔", "all": "🔁 전체 반복", "one": "🔂 한 곡 반복"}
+
+    def _update_mode_label(self):
+        parts = []
+        if self.repeat != "off":
+            parts.append(self._REPEAT_LABELS[self.repeat])
+        if self.shuffle:
+            parts.append("🔀 셔플")
+        self.sub_title = " · ".join(parts)
+
+    def _reset_shuffle(self):
+        self._played = {self.current} if self.playlist else set()
+        self._history = []
+
+    def action_cycle_repeat(self):
+        self.repeat = {"off": "all", "all": "one", "one": "off"}[self.repeat]
+        self._update_mode_label()
+        self.notify(self._REPEAT_LABELS[self.repeat])
+
+    def action_toggle_shuffle(self):
+        self.shuffle = not self.shuffle
+        self._reset_shuffle()
+        self._update_mode_label()
+        self.notify("🔀 셔플 켬" if self.shuffle else "셔플 끔")
+
+    def _next_index(self) -> Optional[int]:
+        n = len(self.playlist)
+        if n == 0:
+            return None
+        if self.shuffle:
+            self._played.add(self.current)
+            remaining = [i for i in range(n) if i not in self._played]
+            if not remaining:
+                if self.repeat == "off":
+                    return None
+                # start a new round; avoid repeating the track just played
+                self._played = {self.current}
+                remaining = [i for i in range(n) if i != self.current] or [self.current]
+            return random.choice(remaining)
+        if self.current < n - 1:
+            return self.current + 1
+        return 0 if self.repeat != "off" else None
+
+    def _track_removed(self, idx: int):
+        """Shift shuffle bookkeeping after playlist[idx] was deleted."""
+        shift = lambda i: i - 1 if i > idx else i
+        self._played = {shift(i) for i in self._played if i != idx}
+        self._history = [shift(i) for i in self._history if i != idx]
 
     # ── Actions ───────────────────────────────────────────────────────────
 
@@ -1152,6 +1314,7 @@ class PlayerApp(App):
             self.engine.stop()
             self.playlist = list(tracks)
             self.current = 0
+            self._reset_shuffle()
             self._rebuild_list(lv)
         elif ext in AUDIO_EXTS | STD_AUDIO_EXTS:
             self.current = len(self.playlist)
@@ -1168,19 +1331,45 @@ class PlayerApp(App):
     def action_toggle_pause(self):
         self.engine.toggle_pause()
 
+    def check_action(self, action: str, parameters) -> bool | None:
+        if action == "seek" and (len(self.screen_stack) > 1
+                                 or isinstance(self.focused, Input)):
+            return False
+        return True
+
+    def action_seek(self, delta: float):
+        self.engine.seek_relative(delta)
+
+    def on_visualizer_panel_seek_requested(self, event: "VisualizerPanel.SeekRequested"):
+        if self.engine.duration > 0:
+            self.engine.seek(event.fraction * self.engine.duration)
+
     def action_next_track(self):
-        if self.current < len(self.playlist) - 1:
-            self.current += 1
-            self._play_current()
-        else:
+        nxt = self._next_index()
+        if nxt is None:
             self.engine.stop()
+            return
+        if self.shuffle:
+            self._history.append(self.current)
+        self.current = nxt
+        self._play_current()
 
     def action_prev_track(self):
         # restart current if played > 3s, else go back
         if self.engine.elapsed > 3.0:
             self._play_current()
+        elif self.shuffle:
+            if self._history:
+                self._played.discard(self.current)
+                self.current = self._history.pop()
+                self._play_current()
+            else:
+                self._play_current()
         elif self.current > 0:
             self.current -= 1
+            self._play_current()
+        elif self.repeat != "off" and self.playlist:
+            self.current = len(self.playlist) - 1
             self._play_current()
 
     def _rebuild_list(self, lv: "ListView") -> None:
@@ -1197,6 +1386,7 @@ class PlayerApp(App):
 
         was_playing_deleted = (del_idx == self.current and self.engine.is_playing)
         self.playlist.pop(del_idx)
+        self._track_removed(del_idx)
 
         self._rebuild_list(lv)
 
@@ -1331,6 +1521,9 @@ class PlayerApp(App):
 
     def on_list_view_selected(self, event: ListView.Selected):
         if event.list_view.index is not None:
+            if self.shuffle and event.list_view.index != self.current:
+                self._history.append(self.current)
+                self._played.add(self.current)
             self.current = event.list_view.index
             self._play_current()
 
